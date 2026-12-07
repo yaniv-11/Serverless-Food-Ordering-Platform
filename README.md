@@ -1,6 +1,6 @@
 # Foodie - Serverless Food Ordering Platform
 
-A full-stack food ordering application built on AWS serverless primitives. Users browse restaurants, manage a cart, authenticate with JWT, pay via Stripe, and track orders - all backed by Lambda, DynamoDB, and event-driven workflows. An MCP-based AI assistant, exposed as a draggable chat widget on the frontend, answers order/spending/restaurant questions through a Langflow-orchestrated agent.
+A full-stack food ordering application built with React and AWS. Users can browse restaurants, manage a cart, authenticate with JWT, pay through Stripe, and track orders. The platform uses API Gateway, AWS Lambda, DynamoDB, SQS, EventBridge, S3, and CloudFront, with an optional MCP-based AI assistant.
 
 ---
 
@@ -23,8 +23,8 @@ A full-stack food ordering application built on AWS serverless primitives. Users
                        |                                                  | Streamable HTTP (MCP)
                        v                                                  v
         +-----------------------------+                    +----------------------------------+
-        |      Lambda Functions       |                    |         MCP Server(s)             |
-        |      (Python 3.12)          |                    |  read-only order/restaurant tools |
+        | Lambda (Python 3.12)        |                    |         MCP Server(s)             |
+        | API container + workers     |                    |  read-only order/restaurant tools |
         +---------------+-------------+                    |  - foodie-mcp-server (Lambda)     |
                         |                                   |  - mcp-render-server (Render)     |
        +-----------+----+----+-----------+                  +-----------------+------------------+
@@ -43,11 +43,13 @@ A full-stack food ordering application built on AWS serverless primitives. Users
   "Current Limitations & Follow-ups".
 ```
 
+CodeBuild builds the API Lambda image and pushes it to ECR.
+
 **Request flow (order placement):**
 
 1. Frontend sends `POST /orders` with a JWT in the `Authorization` header.
 2. API Gateway invokes the **JWT authorizer** - verifies the token and attaches `user_id` to the request context.
-3. **orders-api** reads the verified identity (never trusts the client body), validates menu items against DynamoDB, creates a Stripe PaymentIntent, and stores the order as `pending_payment`.
+3. The **API container Lambda** dispatches the request to the orders handler. It reads the verified identity (never trusts the client body), validates menu items against DynamoDB, creates a Stripe PaymentIntent, and stores the order as `pending_payment`.
 4. Frontend confirms payment with Stripe.js using the returned `client_secret`.
 5. Stripe calls `POST /webhooks/stripe`; **payments-webhook** verifies the signature and updates the order to `paid` or `payment_failed`.
 
@@ -88,12 +90,12 @@ Hosted on **S3** (static website) behind **CloudFront** for HTTPS and CDN cachin
 
 | Method | Path | Lambda | Auth |
 |--------|------|--------|------|
-| `GET` | `/restaurants` | restaurants-api | Public |
-| `GET` | `/restaurants/{id}` | restaurants-api | Public |
-| `POST` | `/auth/login` | auth-login | Public |
-| `POST` | `/auth/signup` | auth-login | Public |
-| `POST` | `/orders` | orders-api | JWT |
-| `GET` | `/orders/user/{user_id}` | orders-api | JWT |
+| `GET` | `/restaurants` | API container Lambda (`restaurants` handler) | Public |
+| `GET` | `/restaurants/{id}` | API container Lambda (`restaurants` handler) | Public |
+| `POST` | `/auth/login` | API container Lambda (`auth` handler) | Public |
+| `POST` | `/auth/signup` | API container Lambda (`auth` handler) | Public |
+| `POST` | `/orders` | API container Lambda (`orders` handler) | JWT |
+| `GET` | `/orders/user/{user_id}` | API container Lambda (`orders` handler) | JWT |
 | `POST` | `/webhooks/stripe` | payments-webhook | Stripe signature |
 | `POST` | `/mcp` | mcp-server | None (open - see limitations) |
 
@@ -103,21 +105,20 @@ Every browser-facing route has an `OPTIONS` preflight (MOCK integration) returni
 
 ---
 
-### Lambda Functions (`lambda/`)
+### Lambda Functions (`lambda-functions/`)
 
-| Function | Trigger | Responsibility |
-|----------|---------|----------------|
-| **restaurants-api** | API Gateway | List restaurants and fetch restaurant + menu; **Upstash Redis** cache (60s TTL) with graceful DynamoDB fallback |
-| **auth-login** | API Gateway | Signup and login; PBKDF2-HMAC-SHA256 password hashing (600k iterations); issues HS256 JWTs; publishes new-user events to SQS |
-| **orders-api** | API Gateway | Create orders, compute totals from live menu prices, initiate Stripe PaymentIntents (INR), list user orders with ownership checks |
-| **payments-webhook** | API Gateway | Verify Stripe webhook signatures; update order status via `payment_intent_id` GSI lookup |
-| **jwt-authorizer** | API Gateway | Validate JWT signature and expiry (HMAC-SHA256); attach verified `user_id` to downstream context - never trusts a client-supplied identity |
-| **mcp-server** | API Gateway (`POST /mcp`) | Read-only MCP tool server: recent orders, spending summary, order status, top-rated restaurants, restaurant menu. Same code path as `mcp-render-server/`, deployed separately as a Lambda |
-| **welcome-notifier** | SQS | Async side-effect on signup (simulated welcome email) - decoupled from the signup response path |
-| **signup-digest** | EventBridge (daily) | Scheduled job reporting total registered users |
-| **seed-restaurants** | Manual invoke | One-time population of sample restaurants and menu items |
+| Deployed function / handler | Trigger | Responsibility |
+|-----------------------------|---------|----------------|
+| **`foodie-api-container`** (`api`, `auth-login`, `restaurants-api`, `orders-api` source) | API Gateway | One Lambda container image dispatches auth, restaurant, and order HTTP routes to their existing Python handlers |
+| **jwt-authorizer** | API Gateway | Validate JWT signature and expiry; attach verified `user_id` to the request context |
+| **payments-webhook** | API Gateway | Verify Stripe webhook signatures and update order status |
+| **welcome-notifier** | SQS | Process signup events asynchronously |
+| **signup-digest** | EventBridge (daily) | Report the registered-user count |
+| **seed-restaurants** | Manual invoke | Populate sample restaurants and menu items |
 
-All application Lambdas run **Python 3.12** and are packaged and deployed via Terraform.
+The container image is built from `lambda-functions/api/Dockerfile`. The dispatcher is in `lambda-functions/api/lambda_function.py`; it loads the `auth-login`, `restaurants-api`, or `orders-api` handler based on the API Gateway request. These are grouped for the HTTP API only. The JWT authorizer, Stripe webhook, queue consumer, scheduled job, and seed job remain separate functions because they have different triggers or responsibilities.
+
+The API container image is built by **CodeBuild**, stored in **ECR**, and deployed to Lambda. The other functions are separate deployments. The current Terraform configuration describes the original separate API Lambda integrations; it does not yet manage the manually created container Lambda, ECR/CodeBuild setup, or console-updated API Gateway integrations.
 
 ---
 
@@ -127,12 +128,12 @@ The same MCP server implementation is deployed two ways, both exposing five read
 
 | Deployment | Location | Transport | Runtime |
 |------------|----------|-----------|---------|
-| **AWS Lambda** | `lambda/mcp-server/`, `POST /mcp` on the existing API Gateway | Lambda proxy | Python 3.12, `foodie-mcp-server-role` (least-privilege: `GetItem`/`Query`/`Scan` on orders/restaurants/menu_items only - no `users` table access, no write actions) |
+| **AWS Lambda** | `mcp-server/`, `POST /mcp` on the existing API Gateway | Lambda proxy | Python 3.12, `foodie-mcp-server-role` (least-privilege: `GetItem`/`Query`/`Scan` on orders/restaurants/menu_items only - no `users` table access, no write actions) |
 | **Standalone (Render)** | `mcp-render-server/server.py` | Streamable HTTP (`mcp.server.mcpserver.MCPServer`, mounted at `/mcp`) | Python, own IAM user with the same read-only DynamoDB scope, credentials supplied via Render environment variables |
 
 The Render deployment additionally exposes a `GET /health` route (via `custom_route`) so Render's health checks get a `200` instead of a `404` against the MCP server's only other route.
 
-**Langflow / AI Central flow:** a flow built on Aptean's internal AI Central platform wires these tools into a conversational agent:
+**Langflow / AI Central flow:** a flow wires these tools into a conversational agent:
 
 ```
 Webhook  ->  Parser (Stringify)  ->  Digital Coworker (agent + MCP Tools)  ->  Chat Output
@@ -162,7 +163,7 @@ All DynamoDB tables use **PAY_PER_REQUEST** billing - no provisioned capacity to
 
 | Service | Resource | Flow |
 |---------|----------|------|
-| **SQS** | `foodie-new-users` | auth-login -> queue -> welcome-notifier (batch size 10) |
+| **SQS** | `foodie-new-users` | API container's auth handler -> queue -> welcome-notifier (batch size 10) |
 | **EventBridge** | `rate(1 day)` rule | signup-digest daily user count report |
 
 ---
@@ -177,16 +178,18 @@ All DynamoDB tables use **PAY_PER_REQUEST** billing - no provisioned capacity to
 
 ---
 
-### Infrastructure (`terraform/`)
+### Infrastructure and deployment
 
-Infrastructure is fully defined as code with Terraform (AWS provider ~> 5.0):
+The `terraform/` directory contains Terraform definitions for the original AWS stack, including the data stores, API Gateway, static hosting, and separate Lambda functions. The current container deployment is configured manually in the AWS Console:
 
-- **Compute:** 9 Lambda functions (including `mcp-server`) with per-function or shared IAM roles
-- **API:** API Gateway REST API with explicit deployment triggers
-- **Storage:** S3 bucket, 4 DynamoDB tables, SQS queue
-- **CDN:** CloudFront distribution in front of S3
-- **Security:** Least-privilege IAM - dedicated roles for the JWT authorizer (logs only), payments webhook (orders `Query`/`UpdateItem` only), and the MCP server (`GetItem`/`Query`/`Scan` on three tables only)
-- **Secrets:** JWT secret, Stripe keys, Upstash credentials passed as Terraform variables (never committed - `terraform.tfvars` is gitignored)
+- **Build:** CodeBuild uses the root `buildspec.yml` to build `lambda-functions/api/Dockerfile`.
+- **Image registry:** ECR stores the `foodie-api` container image (the repository name can be changed in `buildspec.yml`).
+- **HTTP compute:** Lambda runs the image as `foodie-api-container`; API Gateway routes the auth, restaurants, and orders methods to it.
+- **Other compute:** The JWT authorizer, Stripe webhook, SQS consumer, EventBridge job, and seed function remain separate Lambda functions.
+- **Data and frontend:** DynamoDB, SQS, S3, and CloudFront are existing application resources and should be reused.
+- **Credentials:** Keep JWT, Stripe, and Upstash secrets in Lambda environment variables or a secrets manager. Never commit secrets or Terraform state.
+
+**Terraform and manual AWS configuration are not currently in sync.** In particular, the Terraform API Gateway integrations still refer to the original separate API Lambdas. A later `terraform apply` can restore those integrations or otherwise conflict with console changes. Do not apply Terraform after the manual migration without first updating and reviewing the Terraform configuration.
 
 ---
 
@@ -209,12 +212,12 @@ Restaurant listings and details are cached in Upstash Redis for 60 seconds. Cach
 
 ### Least-privilege IAM
 
-Four IAM patterns instead of one monolithic role:
+The Terraform-managed functions use scoped roles/policies rather than one monolithic role. The manually created API container Lambda also needs its own execution role with only the permissions its handlers need:
 
-1. **Shared app role** - DynamoDB + SQS for core Lambdas
-2. **JWT authorizer role** - CloudWatch Logs only
-3. **Payments webhook role** - Query/UpdateItem on orders table only
-4. **MCP server role** - GetItem/Query/Scan on orders, restaurants, and menu_items only; deliberately excludes the `users` table and all write actions, since the assistant only ever needs to answer questions, never mutate state
+- **API container role** - CloudWatch Logs; DynamoDB `GetItem`, `PutItem`, `Query`, and `Scan` on the users, restaurants, menu-items, and orders tables; `sqs:SendMessage` on the new-users queue
+- **JWT authorizer role** - CloudWatch Logs only
+- **Payments webhook role** - Query/UpdateItem on the orders table only
+- **MCP server role** - GetItem/Query/Scan on orders, restaurants, and menu-items only; deliberately excludes the `users` table and all write actions
 
 ### AI assistant scoped to read-only tools
 
@@ -224,9 +227,9 @@ The MCP server is intentionally limited to five read-only tools with no path to 
 
 No servers, no connection pools, no always-on cost. DynamoDB on-demand, Lambda per-invocation billing, and S3/CloudFront static hosting keep the stack suitable for learning projects and low-traffic production workloads.
 
-### Infrastructure as code
+### Infrastructure as code and manual deployment
 
-Every AWS resource - routes, CORS, Lambda permissions, deployment triggers, GSI definitions, the MCP server's IAM role - is in Terraform. Route changes trigger redeployment via `filesha1` triggers to avoid stale API Gateway snapshots.
+Terraform manages the resources defined under `terraform/`, but the container image pipeline and API Gateway integration changes described below are currently configured in the AWS Console. Keep this distinction in mind: a Terraform apply can revert console-managed integration changes.
 
 ---
 
@@ -242,63 +245,65 @@ Every AWS resource - routes, CORS, Lambda permissions, deployment triggers, GSI 
 ## Project Structure
 
 ```
-Food-Ordering/
+Serverless-Food-Ordering-Platform/
 ├── frontend/              # React SPA (Vite)
 │   ├── src/
 │   │   ├── pages/         # Home, RestaurantDetail, Cart, Orders, Login, Signup
 │   │   ├── components/    # Navbar, RestaurantCard, MenuItemCard, ChatWidget
 │   │   ├── context/       # UserContext, CartContext
 │   │   └── api.js         # Axios client + JWT interceptor + chat webhook client
-├── lambda/
+├── lambda-functions/
+│   ├── api/                 # Lambda container dispatcher, Dockerfile, requirements
 │   ├── auth-login/
 │   ├── restaurants-api/
 │   ├── orders-api/
 │   ├── payments-webhook/
 │   ├── jwt-authorizer/
-│   ├── mcp-server/
 │   ├── welcome-notifier/
 │   ├── signup-digest/
 │   └── seed-restaurants/
-├── mcp-render-server/     # Standalone MCP server (same tools as lambda/mcp-server), deployed to Render
+├── mcp-server/             # MCP server source
+├── buildspec.yml           # CodeBuild Docker build and ECR push instructions
+├── mcp-render-server/      # Standalone MCP server, deployed to Render
 │   ├── server.py
 │   ├── requirements.txt
 │   └── .env.example
-└── terraform/             # Full AWS stack (main.tf, *.tf)
+└── terraform/              # Terraform definitions for the original AWS stack
 ```
 
 ---
 
 ## Quick Start
 
-### Prerequisites
+### AWS Console: build and deploy the API container
 
-- AWS account with CLI configured
-- Terraform >= 1.6
-- Node.js 18+
-- [Upstash Redis](https://upstash.com/) REST URL and token
-- [Stripe](https://stripe.com/) test keys and webhook secret
-- A Render account (for the standalone MCP server) and access to the AI Central/Langflow instance the ChatWidget talks to
+Use the same AWS Region for ECR, CodeBuild, Lambda, API Gateway, and the existing DynamoDB/SQS resources. The current buildspec expects a private ECR repository and builds from the `lambda-functions` directory.
 
-### 1. Deploy infrastructure
+1. **Create the ECR repository.** In **Amazon ECR → Private repositories**, create the repository named in `REPOSITORY_URI` in `buildspec.yml` (currently `foodie-container`).
+2. **Check the buildspec.** Keep `buildspec.yml` at the repository root. Set `REPOSITORY_URI` to your ECR repository URI, commit the file, and push it to the branch CodeBuild will build.
+3. **Create the CodeBuild project.** Connect the GitHub repository and branch, use the root `buildspec.yml`, choose a Linux x86_64 standard environment, and enable **Privileged** mode for Docker.
+4. **Grant CodeBuild ECR permissions.** Its service role needs `ecr:GetAuthorizationToken` and image-upload permissions scoped to the target repository.
+5. **Build the image.** Start a build in CodeBuild. Confirm it succeeds and that the commit-based image tag appears under **ECR → Repositories → Images**.
+6. **Create the Lambda function.** Choose **Lambda → Create function → Container image**, select the pushed ECR image, use x86_64 architecture, and configure an execution role with CloudWatch Logs, the needed DynamoDB permissions, and `sqs:SendMessage` on the signup queue.
+7. **Configure environment variables.** Set `TABLE_NAME`, `NEW_USER_QUEUE_URL`, `JWT_SECRET`, `RESTAURANTS_TABLE`, `MENU_ITEMS_TABLE`, `ORDERS_TABLE`, `STRIPE_SECRET_KEY`, `UPSTASH_REDIS_REST_URL`, and `UPSTASH_REDIS_REST_TOKEN`. Use the exact names/values from the existing resources and Lambdas; the JWT secret must match the JWT authorizer's secret. Do not put secret values in source control.
+8. **Test the Lambda.** Test a public `GET /restaurants` API Gateway proxy event before changing the live API integrations.
+9. **Update API Gateway.** For `POST /auth/login`, `POST /auth/signup`, `GET /restaurants`, `GET /restaurants/{id}`, `POST /orders`, and `GET /orders/user/{user_id}`, set the Lambda proxy integration to the container Lambda. Keep the existing JWT authorizer on both orders methods. Leave `OPTIONS` methods and `POST /webhooks/stripe` unchanged.
+10. **Deploy the API.** Deploy API Gateway to the existing `prod` stage, then test restaurant, auth, and authenticated order routes.
+11. **Deploy future image versions.** CodeBuild pushes a new commit-based image tag, but pushing does not update Lambda automatically. Select the new tag under the Lambda function's **Deploy new image** action and deploy it.
 
-```bash
-cd terraform
-# Create terraform.tfvars with the variables defined in variables.tf
-terraform init
-terraform apply
-```
+The API container is only for the HTTP auth, restaurant, and order handlers. Do not route the Stripe webhook, JWT authorizer, SQS consumer, scheduled job, or seed invocation to this container.
 
-Note the outputs: `api_gateway_url`, `cloudfront_url`, `s3_bucket_name`, `seed_lambda_name`. This also provisions the `mcp-server` Lambda, its IAM role, and the `/mcp` route.
+### Existing infrastructure and data
 
-### 2. Seed sample data
+Reuse your existing AWS resources. Do not create duplicate tables or queues just for the container migration. Terraform outputs and the AWS Console can be used to find the API URL, DynamoDB table names, SQS queue URL, S3 bucket, and CloudFront distribution.
 
-Invoke the **seed-restaurants** Lambda once from the AWS Console (Test with an empty event).
+The container image currently uses Lambda's Python 3.12 base image; it is **not an ECS web-server image**. ECS would require an HTTP-server application/container and a separate deployment design.
 
-### 3. Configure Stripe webhook
+### Optional: configure Stripe and seed data
 
-Register `https://<api-gateway-url>/prod/webhooks/stripe` in the Stripe dashboard for `payment_intent.succeeded` and `payment_intent.payment_failed`. Copy the signing secret into `terraform.tfvars` and re-apply if needed.
+Invoke **seed-restaurants** once from the Lambda console if the restaurants/menu tables have not been seeded. Register the existing API URL's `/prod/webhooks/stripe` endpoint with Stripe for `payment_intent.succeeded` and `payment_intent.payment_failed`; keep that route connected to the separate payments-webhook Lambda.
 
-### 4. Deploy the standalone MCP server (Render)
+### Optional: deploy the standalone MCP server (Render)
 
 ```bash
 cd mcp-render-server
@@ -307,11 +312,11 @@ cp .env.example .env   # fill in real values, then paste into Render's Environme
 
 Set `ORDERS_TABLE`, `RESTAURANTS_TABLE`, `MENU_ITEMS_TABLE` (from the Terraform outputs / DynamoDB console), `AWS_REGION`, and `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` for a dedicated IAM user scoped to `GetItem`/`Query`/`Scan` on those three tables. Deploy from the connected GitHub repo; Render injects `PORT` automatically.
 
-### 5. Point the Langflow/AI Central flow at the MCP server
+### Optional: point the Langflow/AI Central flow at the MCP server
 
 In the flow's **MCP Tools** node, connect to the Render URL's `/mcp` endpoint using the **Streamable HTTP** transport (not SSE). Set the **Digital Coworker** agent's instructions to use the connected tools and to only trust a verified `user_id` from session context, never one typed in chat.
 
-### 6. Build and deploy frontend
+### Build and deploy frontend
 
 ```bash
 cd frontend
@@ -326,7 +331,7 @@ aws cloudfront create-invalidation --distribution-id <cloudfront-distribution-id
 
 The invalidation step matters: CloudFront caches responses for up to an hour by default, so without it a fresh deploy can appear not to have taken effect.
 
-Open the **CloudFront URL** from Terraform outputs.
+Open the **CloudFront URL** for the frontend.
 
 ---
 
@@ -341,6 +346,22 @@ Open the **CloudFront URL** from Terraform outputs.
 | `stripe_webhook_secret` | Stripe webhook signing secret (`whsec_...`) |
 | `upstash_redis_rest_url` | Upstash REST endpoint |
 | `upstash_redis_rest_token` | Upstash REST token |
+
+### API container Lambda
+
+These are environment-variable **names**, not literal values. Set them on the `foodie-api-container` function using values from your existing AWS resources and Lambda configuration. The DynamoDB table and SQS queue names must match exactly. `JWT_SECRET` must be the same secret used by both the auth handler and JWT authorizer.
+
+| Variable | Value source / purpose |
+|----------|------------------------|
+| `TABLE_NAME` | Existing users DynamoDB table |
+| `NEW_USER_QUEUE_URL` | Existing new-users SQS queue URL |
+| `JWT_SECRET` | Shared JWT signing/verification secret |
+| `RESTAURANTS_TABLE` | Existing restaurants DynamoDB table |
+| `MENU_ITEMS_TABLE` | Existing menu-items DynamoDB table |
+| `ORDERS_TABLE` | Existing orders DynamoDB table |
+| `STRIPE_SECRET_KEY` | Stripe secret key used by the orders handler |
+| `UPSTASH_REDIS_REST_URL` | Upstash Redis REST endpoint |
+| `UPSTASH_REDIS_REST_TOKEN` | Upstash Redis REST token |
 
 ### Frontend (`frontend/.env`)
 
