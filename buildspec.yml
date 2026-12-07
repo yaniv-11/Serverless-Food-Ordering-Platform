@@ -1,0 +1,17 @@
+version: 0.2
+
+env:
+  variables:
+    REPOSITORY_URI: "541627697142.dkr.ecr.ap-southeast-2.amazonaws.com/foodie-container"
+
+phases:
+  pre_build:
+    commands:
+      - aws ecr get-login-password --region "$AWS_DEFAULT_REGION" | docker login --username AWS --password-stdin "$(echo "$REPOSITORY_URI" | cut -d/ -f1)"
+  build:
+    commands:
+      - |
+        IMAGE_TAG=$(echo "$CODEBUILD_RESOLVED_SOURCE_VERSION" | cut -c 1-7)
+        docker build -f lambda-functions/api/Dockerfile -t "$REPOSITORY_URI:$IMAGE_TAG" lambda-functions
+        docker push "$REPOSITORY_URI:$IMAGE_TAG"
+        echo "Pushed image: $REPOSITORY_URI:$IMAGE_TAG"
